@@ -1,0 +1,316 @@
+const express = require('express');
+const bcrypt = require('bcrypt');
+const rateLimit = require('express-rate-limit');
+const helmet = require('helmet');
+const crypto = require('crypto');
+
+const app = express();
+app.use(express.json());
+
+// Security Headers (Configured to allow QRCode.js CDN script)
+app.use(
+  helmet({
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'", "'unsafe-inline'", "https://cdnjs.cloudflare.com"],
+        styleSrc: ["'self'", "'unsafe-inline'"],
+        imgSrc: ["'self'", "data:"]
+      }
+    }
+  })
+);
+
+// Rate Limiter: Maximum 5 edit attempts per 15 minutes per IP
+const editLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  message: { error: 'Too many failed attempts. Try again in 15 minutes.' }
+});
+
+// In-Memory Database (Stores hashed passwords and info)
+const database = {};
+
+// ---------------- API ENDPOINTS ----------------
+
+// 1. Create New Record
+app.post('/api/qr/create', async (req, res) => {
+  const { info, password } = req.body;
+  if (!info || !password) {
+    return res.status(400).json({ error: 'Both Information and Password are required.' });
+  }
+
+  const recordId = 'REC_' + crypto.randomBytes(8).toString('hex');
+  const hashedPassword = await bcrypt.hash(password, 12);
+
+  database[recordId] = {
+    info: info,
+    passwordHash: hashedPassword
+  };
+
+  res.json({ id: recordId });
+});
+
+// 2. Fetch Record Info (Public Endpoint - Passwords Never Exposed)
+app.get('/api/qr/:id', (req, res) => {
+  const record = database[req.params.id];
+  if (!record) return res.status(404).json({ error: 'Record not found.' });
+
+  res.json({ info: record.info });
+});
+
+// 3. Edit Record Data (Secure Backend Validation)
+app.post('/api/qr/:id/edit', editLimiter, async (req, res) => {
+  const { password, newInfo } = req.body;
+  const record = database[req.params.id];
+
+  if (!record) return res.status(404).json({ error: 'Record not found.' });
+
+  const isMatch = await bcrypt.compare(password, record.passwordHash);
+  if (!isMatch) {
+    return res.status(401).json({ error: 'Incorrect Password! Access Denied.' });
+  }
+
+  record.info = newInfo;
+  res.json({ success: true, info: record.info });
+});
+
+// ---------------- FRONTEND HTML SERVING ----------------
+
+app.get('*', (req, res) => {
+  res.send(`
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Dynamic QR Manager</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  <style>
+    * { box-sizing: border-box; font-family: Arial, sans-serif; }
+    body { max-width: 500px; margin: 40px auto; padding: 20px; border: 1px solid #ccc; border-radius: 10px; background-color: #fafafa; }
+    h2 { margin-top: 0; color: #333; text-align: center; }
+    .field { margin-bottom: 20px; }
+    label { display: block; margin-bottom: 8px; font-weight: bold; color: #444; }
+    input[type="text"], input[type="password"] { width: 100%; padding: 10px; border: 1px solid #ccc; border-radius: 5px; font-size: 14px; }
+    .pw-row { display: flex; gap: 8px; }
+    .pw-row input { flex: 1; }
+    .btn-toggle { background-color: #6c757d; color: white; border: none; padding: 10px 14px; border-radius: 5px; cursor: pointer; white-space: nowrap; }
+    .btn-toggle:hover { background-color: #5a6268; }
+    .btn-main { width: 100%; background-color: #28a745; color: white; border: none; padding: 12px; font-size: 16px; font-weight: bold; border-radius: 5px; cursor: pointer; }
+    .btn-main:hover { background-color: #218838; }
+    .btn-edit { background-color: #007bff; color: white; border: none; padding: 10px 20px; font-size: 15px; border-radius: 5px; cursor: pointer; }
+    .btn-edit:hover { background-color: #0069d9; }
+    .hidden { display: none !important; }
+    #infoBox { padding: 12px; background: #e9ecef; border-radius: 5px; min-height: 40px; word-break: break-word; }
+    #qrContainer { text-align: center; margin: 25px 0; }
+    #qrcode { display: inline-block; padding: 10px; background: white; border: 1px solid #ddd; border-radius: 5px; }
+    
+    .modal-overlay { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.5); display: flex; align-items: center; justify-content: center; }
+    .modal { background: white; padding: 25px; border-radius: 8px; width: 90%; max-width: 400px; }
+    .modal-actions { display: flex; gap: 10px; margin-top: 15px; }
+    .modal-actions button { flex: 1; padding: 10px; border: none; border-radius: 5px; cursor: pointer; font-weight: bold; }
+    .btn-cancel { background: #dc3545; color: white; }
+  </style>
+</head>
+<body>
+
+  <!-- 1. ADDING / EDITING INFORMATION PAGE -->
+  <div id="formPage">
+    <h2 id="formHeader">Adding Information Page</h2>
+    
+    <div class="field">
+      <label for="infoInput">Information Data:</label>
+      <input type="text" id="infoInput" placeholder="Enter information details...">
+    </div>
+
+    <div class="field">
+      <label for="passwordInput">Security Password:</label>
+      <div class="pw-row">
+        <input type="password" id="passwordInput" placeholder="Enter password">
+        <button type="button" class="btn-toggle" id="pwToggleBtn" onclick="togglePasswordVisibility('passwordInput', 'pwToggleBtn')">Show Password</button>
+      </div>
+    </div>
+
+    <!-- Make QR Code Button at the End -->
+    <div class="field" style="margin-top: 30px;">
+      <button type="button" class="btn-main" onclick="handleMakeQR()">Make QR Code</button>
+    </div>
+  </div>
+
+  <!-- 2. SCANNED / VIEW PAGE -->
+  <div id="viewPage" class="hidden">
+    <h2>Scanned / View Page</h2>
+    
+    <div class="field">
+      <label>Current Saved Information:</label>
+      <div id="infoBox"></div>
+    </div>
+
+    <div id="qrContainer">
+      <label>Permanent Printed QR Code:</label>
+      <p style="font-size: 12px; color: #666; margin-bottom: 10px;">(This QR image remains unchanged across updates)</p>
+      <div id="qrcode"></div>
+    </div>
+
+    <div style="text-align: center; margin-top: 20px;">
+      <button type="button" class="btn-edit" onclick="openPasswordModal()">EDIT QR</button>
+    </div>
+  </div>
+
+  <!-- 3. PASSWORD PROMPT MODAL FOR EDITING -->
+  <div id="passwordModal" class="modal-overlay hidden">
+    <div class="modal">
+      <h3 style="margin-top: 0;">Password Required</h3>
+      <p style="font-size: 14px; color: #666;">Enter password to unlock editing for this QR Code:</p>
+      
+      <div class="field">
+        <div class="pw-row">
+          <input type="password" id="editPasswordInput" placeholder="Enter password">
+          <button type="button" class="btn-toggle" id="editPwToggleBtn" onclick="togglePasswordVisibility('editPasswordInput', 'editPwToggleBtn')">Show Password</button>
+        </div>
+      </div>
+
+      <div class="modal-actions">
+        <button type="button" class="btn-cancel" onclick="closePasswordModal()">Cancel</button>
+        <button type="button" class="btn-edit" onclick="verifyAndEdit()">Confirm Edit</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let currentRecordId = null;
+
+    function togglePasswordVisibility(inputId, btnId) {
+      const input = document.getElementById(inputId);
+      const btn = document.getElementById(btnId);
+
+      if (input.type === 'password') {
+        input.type = 'text';
+        btn.innerText = 'Close Password';
+      } else {
+        input.type = 'password';
+        btn.innerText = 'Show Password';
+      }
+    }
+
+    async function handleMakeQR() {
+      const info = document.getElementById('infoInput').value.trim();
+      const password = document.getElementById('passwordInput').value.trim();
+
+      if (!info || !password) {
+        alert('Please fill out both Information and Password fields.');
+        return;
+      }
+
+      if (!currentRecordId) {
+        const response = await fetch('/api/qr/create', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ info, password })
+        });
+        const data = await response.json();
+        
+        if (response.ok) {
+          currentRecordId = data.id;
+          window.history.pushState({}, '', '?id=' + currentRecordId);
+          loadViewPage(currentRecordId);
+        } else {
+          alert(data.error || 'Failed to create QR code.');
+        }
+      } else {
+        const response = await fetch('/api/qr/' + currentRecordId + '/edit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password, newInfo: info })
+        });
+        const data = await response.json();
+
+        if (response.ok) {
+          loadViewPage(currentRecordId);
+        } else {
+          alert(data.error || 'Update failed.');
+        }
+      }
+    }
+
+    async function loadViewPage(id) {
+      const response = await fetch('/api/qr/' + id);
+      if (!response.ok) {
+        alert('Record not found.');
+        return;
+      }
+      const data = await response.json();
+
+      document.getElementById('infoBox').innerText = data.info;
+
+      const permanentUrl = window.location.origin + window.location.pathname + '?id=' + id;
+
+      const qrContainer = document.getElementById('qrcode');
+      qrContainer.innerHTML = '';
+      new QRCode(qrContainer, {
+        text: permanentUrl,
+        width: 180,
+        height: 180
+      });
+
+      document.getElementById('formPage').classList.add('hidden');
+      document.getElementById('viewPage').classList.remove('hidden');
+    }
+
+    function openPasswordModal() {
+      document.getElementById('editPasswordInput').value = '';
+      document.getElementById('passwordModal').classList.remove('hidden');
+    }
+
+    function closePasswordModal() {
+      document.getElementById('passwordModal').classList.add('hidden');
+    }
+
+    async function verifyAndEdit() {
+      const enteredPassword = document.getElementById('editPasswordInput').value;
+      if (!enteredPassword) {
+        alert('Password is required.');
+        return;
+      }
+
+      const getRes = await fetch('/api/qr/' + currentRecordId);
+      const currentData = await getRes.json();
+
+      const response = await fetch('/api/qr/' + currentRecordId + '/edit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: enteredPassword, newInfo: currentData.info })
+      });
+
+      const data = await response.json();
+
+      if (response.ok) {
+        closePasswordModal();
+        document.getElementById('infoInput').value = currentData.info;
+        document.getElementById('passwordInput').value = enteredPassword;
+        document.getElementById('formHeader').innerText = 'Editing Information';
+
+        document.getElementById('viewPage').classList.add('hidden');
+        document.getElementById('formPage').classList.remove('hidden');
+      } else {
+        alert(data.error || 'Incorrect Password!');
+      }
+    }
+
+    window.onload = function() {
+      const urlParams = new URLSearchParams(window.location.search);
+      const scannedId = urlParams.get('id');
+      if (scannedId) {
+        currentRecordId = scannedId;
+        loadViewPage(scannedId);
+      }
+    };
+  </script>
+</body>
+</html>
+  `);
+});
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log('Secure Server active on http://localhost:' + PORT));
